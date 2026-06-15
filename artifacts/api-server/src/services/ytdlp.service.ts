@@ -18,8 +18,8 @@ function parseYtdlpError(stderr: string): string {
   if (/Sign in to confirm your age/i.test(stderr)) {
     return "Conteúdo com restrição de idade.";
   }
-  if (/not available in your country/i.test(stderr)) {
-    return "Este stream está restrito geograficamente. O servidor precisa estar na região correta para aceder.";
+  if (/not available in your country/i.test(stderr) || /available in.*brazil/i.test(stderr) || /geo.?block/i.test(stderr)) {
+    return "Este conteúdo está restrito ao Brasil 🇧🇷 mas o servidor não está em território brasileiro. Para resolver, faz deploy da app numa região do Brasil (e.g. Replit Deploy → São Paulo).";
   }
   if (/This is not a live stream/i.test(stderr) || /is not currently live/i.test(stderr)) {
     return "Este vídeo não é uma live em andamento.";
