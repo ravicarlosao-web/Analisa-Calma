@@ -6,6 +6,10 @@ import { logger } from "./lib/logger";
 
 const app: Express = express();
 
+// Replit runs behind a reverse proxy — trust the first hop so rate-limit
+// and other IP-based middleware see the real client address.
+app.set("trust proxy", 1);
+
 app.use(
   pinoHttp({
     logger,

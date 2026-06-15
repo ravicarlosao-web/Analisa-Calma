@@ -30,9 +30,25 @@ function parseYtdlpError(stderr: string): string {
   return "Erro ao extrair informações da live. Verifica se o URL está correcto e se a live está em andamento.";
 }
 
+// Known install locations for yt-dlp when pip installs to .pythonlibs
+const EXTRA_PATHS = [
+  "/home/runner/workspace/.pythonlibs/bin",
+  "/home/runner/.local/bin",
+  "/usr/local/bin",
+];
+
+function buildEnv(): NodeJS.ProcessEnv {
+  const existing = process.env["PATH"] ?? "";
+  const extra = EXTRA_PATHS.join(":");
+  return { ...process.env, PATH: `${extra}:${existing}` };
+}
+
 function runYtdlp(args: string[], timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    const proc = spawn("yt-dlp", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn("yt-dlp", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: buildEnv(),
+    });
     let stdout = "";
     let stderr = "";
 
