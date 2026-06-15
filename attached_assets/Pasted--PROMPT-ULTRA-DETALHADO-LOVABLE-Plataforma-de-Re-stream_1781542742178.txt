@@ -1,0 +1,648 @@
+# PROMPT ULTRA-DETALHADO — LOVABLE
+## Plataforma de Re-stream de Lives do YouTube (Uso Pessoal)
+
+---
+
+## CONTEXTO E OBJECTIVO
+
+Quero construir uma aplicação web completa, full-stack, com frontend em React e backend em Node.js/Express (com Supabase opcional para persistência), que funcione como uma plataforma pessoal de re-stream de lives do YouTube. O utilizador (apenas eu) cola o link de uma live do YouTube, o servidor puxa esse stream usando `yt-dlp` e `ffmpeg`, converte para HLS (HTTP Live Streaming), e serve os segmentos de vídeo directamente na interface web através de um player de vídeo embutido. A plataforma deve parecer e comportar-se como um produto profissional, não como um projecto de teste.
+
+---
+
+## STACK TÉCNICA OBRIGATÓRIA
+
+### Frontend
+- React 18+ com TypeScript
+- Tailwind CSS para estilos
+- shadcn/ui para componentes de interface
+- `hls.js` para reprodução de streams HLS no browser
+- React Query (TanStack Query) para gestão de estado do servidor
+- Zustand para estado global da aplicação
+- React Hook Form + Zod para validação de formulários
+- Lucide React para ícones
+
+### Backend (dentro do Lovable / servidor Node.js)
+- Node.js com Express
+- `yt-dlp` (instalado como dependência do sistema ou via `yt-dlp-wrap` npm package)
+- `ffmpeg` (via `fluent-ffmpeg` npm package)
+- `child_process` para executar processos do sistema
+- `fs` e `path` para gestão de ficheiros temporários
+- `cors` configurado correctamente
+- `uuid` para identificação única de sessões de stream
+- `node-cron` para limpeza automática de ficheiros temporários
+
+### Variáveis de Ambiente Necessárias
+```
+VITE_API_URL=http://localhost:3001
+PORT=3001
+MAX_STREAMS=1
+HLS_SEGMENT_DURATION=4
+HLS_LIST_SIZE=10
+TEMP_DIR=./tmp/streams
+CLEANUP_INTERVAL_MINUTES=30
+```
+
+---
+
+## ARQUITECTURA COMPLETA DO SISTEMA
+
+### Fluxo de dados passo a passo:
+
+```
+[Utilizador cola URL do YouTube]
+        ↓
+[Frontend valida o URL com Zod]
+        ↓
+[POST /api/stream/start enviado ao backend com o URL]
+        ↓
+[Backend valida o URL novamente no servidor]
+        ↓
+[Backend verifica se já existe um stream activo para esse URL]
+        ↓
+[Backend executa yt-dlp para extrair o URL real do stream HLS do YouTube]
+        ↓
+[Backend executa ffmpeg para re-encodar e segmentar em HLS]
+        ↓
+[ffmpeg gera ficheiros .ts (segmentos) e playlist.m3u8 em /tmp/streams/{sessionId}/]
+        ↓
+[Backend responde ao frontend com { sessionId, streamUrl, status: "starting" }]
+        ↓
+[Frontend começa a polling ao endpoint GET /api/stream/{sessionId}/status]
+        ↓
+[Quando status === "ready", frontend inicializa hls.js com a URL da playlist]
+        ↓
+[hls.js pede os segmentos .ts ao backend através de GET /api/stream/{sessionId}/playlist.m3u8]
+        ↓
+[Backend serve os ficheiros estáticos da pasta /tmp/streams/{sessionId}/]
+        ↓
+[Utilizador vê a live no player embutido]
+```
+
+---
+
+## ESTRUTURA DE FICHEIROS DO PROJECTO
+
+```
+/
+├── src/
+│   ├── components/
+│   │   ├── StreamPlayer.tsx          # Player de vídeo com hls.js
+│   │   ├── StreamForm.tsx            # Formulário para colar o URL
+│   │   ├── StreamStatus.tsx          # Estado actual do stream (loading, ready, error)
+│   │   ├── StreamInfo.tsx            # Metadados da live (título, canal, viewers)
+│   │   ├── ErrorBoundary.tsx         # Captura erros globais do React
+│   │   ├── LoadingSpinner.tsx        # Spinner animado
+│   │   └── ui/                       # Componentes shadcn/ui
+│   ├── hooks/
+│   │   ├── useStream.ts              # Hook principal para gestão do stream
+│   │   ├── useStreamStatus.ts        # Hook para polling do status
+│   │   └── useHls.ts                 # Hook para inicialização do hls.js
+│   ├── stores/
+│   │   └── streamStore.ts            # Zustand store para estado global
+│   ├── lib/
+│   │   ├── validators.ts             # Schemas Zod para validação
+│   │   ├── api.ts                    # Funções de chamada à API
+│   │   └── utils.ts                  # Utilitários gerais
+│   ├── types/
+│   │   └── stream.ts                 # Tipos TypeScript do domínio
+│   ├── pages/
+│   │   └── Index.tsx                 # Página principal
+│   └── App.tsx
+├── server/
+│   ├── index.ts                      # Entry point do servidor Express
+│   ├── routes/
+│   │   ├── stream.ts                 # Rotas /api/stream/*
+│   │   └── health.ts                 # Rota /api/health
+│   ├── services/
+│   │   ├── ytdlp.service.ts          # Lógica de extracção com yt-dlp
+│   │   ├── ffmpeg.service.ts         # Lógica de re-encoding com ffmpeg
+│   │   ├── stream.service.ts         # Orquestração do fluxo de stream
+│   │   └── cleanup.service.ts        # Limpeza de ficheiros temporários
+│   ├── middleware/
+│   │   ├── errorHandler.ts           # Middleware de erro global
+│   │   ├── rateLimiter.ts            # Rate limiting das rotas
+│   │   └── logger.ts                 # Logging de requests
+│   └── types/
+│       └── stream.ts                 # Tipos do servidor
+├── tmp/
+│   └── streams/                      # Pasta de segmentos HLS (ignorada no git)
+├── .env
+├── .gitignore
+└── package.json
+```
+
+---
+
+## BACKEND — ESPECIFICAÇÃO DETALHADA
+
+### 1. `server/services/ytdlp.service.ts`
+
+Este serviço é responsável por extrair o URL real do stream HLS do YouTube usando yt-dlp.
+
+**Função principal: `extractStreamUrl(youtubeUrl: string): Promise<string>`**
+
+- Executar o comando: `yt-dlp --no-warnings --get-url -f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" {youtubeUrl}`
+- Se o vídeo não for uma live, retornar erro com mensagem: "Este vídeo não é uma live em andamento."
+- Se o stream exigir geolocalização brasileira (geo-restricted), retornar erro específico: "Este stream está restrito ao Brasil. O servidor precisa estar no Brasil para aceder."
+- Timeout de 30 segundos para o comando yt-dlp
+- Retry automático até 3 vezes em caso de falha de rede
+- Extrair também metadados: título da live, nome do canal, número de espectadores (se disponível)
+- Retornar objeto: `{ streamUrl: string, title: string, channel: string, viewers: number | null }`
+
+**Tratamento de erros específicos do yt-dlp:**
+- `ERROR: This live event will begin in X` → Erro: "A live ainda não começou."
+- `ERROR: Video unavailable` → Erro: "Vídeo indisponível ou privado."
+- `ERROR: Sign in to confirm your age` → Erro: "Conteúdo com restrição de idade."
+- `ERROR: This video is not available in your country` → Erro geográfico.
+- Qualquer outro erro do yt-dlp → Logar o erro completo e retornar mensagem genérica.
+
+---
+
+### 2. `server/services/ffmpeg.service.ts`
+
+Este serviço recebe o URL do stream e converte para HLS.
+
+**Função principal: `startHlsStream(sessionId: string, inputUrl: string): Promise<void>`**
+
+Comando ffmpeg equivalente:
+```bash
+ffmpeg -i {inputUrl} \
+  -c:v copy \
+  -c:a aac \
+  -b:a 128k \
+  -f hls \
+  -hls_time 4 \
+  -hls_list_size 10 \
+  -hls_flags delete_segments+append_list \
+  -hls_segment_filename {outputDir}/segment_%03d.ts \
+  {outputDir}/playlist.m3u8
+```
+
+- Criar a directoria `/tmp/streams/{sessionId}/` antes de iniciar
+- Usar `fluent-ffmpeg` para construir o comando de forma programática
+- Emitir eventos via EventEmitter: `starting`, `ready` (quando o primeiro segmento estiver disponível), `error`, `end`
+- O stream é considerado `ready` quando o ficheiro `playlist.m3u8` existir E contiver pelo menos 2 segmentos
+- Verificar readiness com polling de 500ms no ficheiro m3u8
+- Em caso de erro do ffmpeg, capturar stderr completo e logar
+- Guardar o processo ffmpeg no store para poder ser terminado com `stopStream(sessionId)`
+
+**Função: `stopStream(sessionId: string): Promise<void>`**
+- Terminar o processo ffmpeg associado ao sessionId
+- Aguardar 1 segundo e depois apagar a directoria `/tmp/streams/{sessionId}/`
+
+---
+
+### 3. `server/services/stream.service.ts`
+
+Orquestra o fluxo completo e mantém o estado de todos os streams activos.
+
+**Estado interno (Map em memória):**
+```typescript
+interface StreamSession {
+  id: string;
+  youtubeUrl: string;
+  status: 'extracting' | 'starting' | 'ready' | 'error' | 'stopped';
+  title: string | null;
+  channel: string | null;
+  viewers: number | null;
+  error: string | null;
+  startedAt: Date;
+  lastAccessedAt: Date;
+  ffmpegPid: number | null;
+}
+```
+
+**Funções:**
+- `startStream(youtubeUrl: string): Promise<StreamSession>` — Inicia todo o fluxo
+- `getSession(sessionId: string): StreamSession | null` — Retorna sessão actual
+- `stopSession(sessionId: string): Promise<void>` — Para e limpa sessão
+- `getAllSessions(): StreamSession[]` — Lista todas as sessões (para debug)
+- `touchSession(sessionId: string): void` — Actualiza `lastAccessedAt` (para garbage collection)
+
+**Regra de limite:** Como é uso pessoal, apenas 1 stream activo de cada vez. Se tentar iniciar um segundo, parar o primeiro automaticamente e iniciar o novo.
+
+---
+
+### 4. `server/services/cleanup.service.ts`
+
+- Executar a cada 30 minutos (configurável via env)
+- Verificar todas as sessões em memória
+- Se `lastAccessedAt` for há mais de 1 hora, parar e limpar a sessão
+- Verificar também a pasta `/tmp/streams/` no sistema de ficheiros e apagar directorias órfãs (sem sessão correspondente em memória)
+- Logar todas as operações de limpeza
+
+---
+
+### 5. `server/routes/stream.ts` — API Endpoints
+
+#### `POST /api/stream/start`
+**Request body:**
+```json
+{ "url": "https://www.youtube.com/watch?v=XXXXXXXXXXX" }
+```
+**Validação:**
+- URL deve ser string não vazia
+- URL deve corresponder ao padrão: `^https?://(www\.)?(youtube\.com/watch\?v=|youtu\.be/)[a-zA-Z0-9_-]{11}`
+- Não aceitar URLs de vídeos normais (verificar se é live — feito pelo yt-dlp service)
+
+**Response 200:**
+```json
+{
+  "sessionId": "uuid-v4",
+  "status": "extracting",
+  "message": "A extrair informações da live..."
+}
+```
+**Response 400:** URL inválido
+**Response 409:** Conflito (stream já a ser iniciado — caso improvável mas tratado)
+**Response 500:** Erro interno com mensagem descritiva
+
+---
+
+#### `GET /api/stream/:sessionId/status`
+Retorna o estado actual da sessão.
+
+**Response 200:**
+```json
+{
+  "sessionId": "uuid",
+  "status": "ready",
+  "title": "Nome da Live",
+  "channel": "Nome do Canal",
+  "viewers": 15432,
+  "streamUrl": "/api/stream/uuid/playlist.m3u8",
+  "error": null
+}
+```
+- Se `status === "error"`, incluir `error` com mensagem legível
+- Se `status === "ready"`, incluir `streamUrl`
+- Chamar `touchSession()` sempre que este endpoint for chamado
+
+---
+
+#### `GET /api/stream/:sessionId/playlist.m3u8`
+Serve o ficheiro de playlist HLS.
+- Verificar se a sessão existe e está em status `ready`
+- Servir o ficheiro `/tmp/streams/{sessionId}/playlist.m3u8` com header `Content-Type: application/vnd.apple.mpegurl`
+- Adicionar headers `Cache-Control: no-cache, no-store` para evitar caching
+- Se ficheiro não existir, retornar 404
+
+---
+
+#### `GET /api/stream/:sessionId/segment_:number.ts`
+Serve os segmentos de vídeo individuais.
+- Verificar se sessionId existe
+- Servir o ficheiro `/tmp/streams/{sessionId}/segment_{number}.ts` com `Content-Type: video/MP2T`
+- Se não existir, retornar 404
+
+---
+
+#### `DELETE /api/stream/:sessionId`
+Para o stream e limpa os recursos.
+**Response 200:** `{ "message": "Stream parado com sucesso." }`
+**Response 404:** Sessão não encontrada
+
+---
+
+#### `GET /api/health`
+Health check simples.
+**Response 200:**
+```json
+{
+  "status": "ok",
+  "uptime": 12345,
+  "activeStreams": 1,
+  "ytdlpAvailable": true,
+  "ffmpegAvailable": true,
+  "tempDirWritable": true
+}
+```
+Este endpoint verifica activamente se `yt-dlp` e `ffmpeg` estão instalados e disponíveis no sistema, e se a pasta tmp é gravável.
+
+---
+
+### 6. `server/middleware/`
+
+**`rateLimiter.ts`:**
+- `/api/stream/start`: máximo 5 requests por minuto por IP
+- Todas as outras rotas: máximo 100 requests por minuto por IP
+- Usar `express-rate-limit`
+
+**`errorHandler.ts`:**
+- Capturar todos os erros não tratados
+- Logar o stack trace completo no servidor
+- Retornar ao cliente apenas a mensagem de erro, nunca o stack trace
+- Formato de erro padrão: `{ error: string, code: string, timestamp: string }`
+
+**`logger.ts`:**
+- Logar todos os requests: método, URL, status, duração em ms
+- Usar formato: `[2024-01-15 14:32:01] POST /api/stream/start 200 1243ms`
+
+---
+
+## FRONTEND — ESPECIFICAÇÃO DETALHADA
+
+### Design Visual
+
+**Tema:** Escuro (dark mode por defeito). Fundo `#0a0a0a`, superfícies `#111111`, acentos em vermelho YouTube (`#FF0000`) ou roxo moderno (`#7c3aed`). Escolhe o que ficar mais bonito.
+
+**Layout da página principal:**
+- Header fixo com logo/nome da app ("StreamBR" ou nome similar elegante) e indicador de status do servidor (bolinha verde/vermelha)
+- Área central com o formulário de input do URL
+- Abaixo do formulário, a área do player (inicialmente oculta, aparece quando stream estiver pronto)
+- Footer minimalista
+
+---
+
+### `src/components/StreamForm.tsx`
+
+**Interface:**
+- Campo de input grande e visível com placeholder: "Cola aqui o link da live do YouTube..."
+- Botão "Iniciar Stream" ao lado ou abaixo
+- Link "Parar Stream" visível apenas quando há um stream activo
+- Validação em tempo real: mostrar erro imediatamente se o URL não for do YouTube
+- Ao submeter, desabilitar o botão e mostrar loading state
+- Aceitar URLs nos formatos:
+  - `https://www.youtube.com/watch?v=XXXXXXXXXXX`
+  - `https://youtu.be/XXXXXXXXXXX`
+  - `https://www.youtube.com/live/XXXXXXXXXXX`
+
+**Estados do botão:**
+- Default: "▶ Iniciar Stream"
+- Loading extracting: "A extrair informações..." (com spinner)
+- Loading starting: "A iniciar stream..." (com spinner)
+- Error: volta ao estado default com animação de shake
+- Active stream: mostrar botão "⏹ Parar Stream" em vermelho
+
+---
+
+### `src/components/StreamStatus.tsx`
+
+Componente que mostra o estado actual com animações suaves.
+
+**Estados visuais:**
+1. **Idle:** Nada mostrado
+2. **Extracting:** Card com spinner animado + texto "A extrair informações da live do YouTube..."
+3. **Starting:** Card com barra de progresso animada (indeterminada) + texto "A preparar o stream... Isto pode demorar até 30 segundos."
+4. **Ready:** Card verde com ✓ + título da live + nome do canal + número de espectadores (se disponível) — este card desaparece após 3 segundos e o player ocupa o foco
+5. **Error:** Card vermelho com ✗ + mensagem de erro específica + botão "Tentar novamente"
+
+---
+
+### `src/components/StreamPlayer.tsx`
+
+Player de vídeo completo usando hls.js.
+
+**Inicialização:**
+```typescript
+const hls = new Hls({
+  enableWorker: true,
+  lowLatencyMode: true,
+  backBufferLength: 90,
+  maxBufferLength: 30,
+  liveSyncDurationCount: 3,
+  liveMaxLatencyDurationCount: 10,
+});
+hls.loadSource(streamUrl);
+hls.attachMedia(videoRef.current);
+```
+
+**Funcionalidades do player:**
+- Controlos nativos do browser visíveis (play/pause, volume, fullscreen, velocidade)
+- Indicador "AO VIVO" no canto superior esquerdo (badge vermelho pulsante)
+- Título da live e nome do canal exibidos acima do player
+- Número de espectadores actualizado a cada 60 segundos (via polling ao endpoint de status)
+- Botão "Parar Stream" dentro da área do player
+- Handling de erros de reprodução com retry automático até 3 vezes
+- Se hls.js não suportado, fallback para `<video src={streamUrl}>` nativo (Safari suporta HLS nativamente)
+- Mostrar mensagem de buffering quando o vídeo estiver a carregar
+
+**Eventos hls.js a tratar:**
+- `Hls.Events.MANIFEST_PARSED` → stream pronto, dar play automático
+- `Hls.Events.ERROR` com `fatal: true` → mostrar erro e tentar reconexão
+- `Hls.Events.ERROR` com `fatal: false` → logar mas continuar
+- `Hls.Events.LEVEL_SWITCHED` → actualizar indicador de qualidade se houver múltiplos levels
+
+---
+
+### `src/hooks/useStream.ts`
+
+Hook principal que encapsula toda a lógica de stream.
+
+```typescript
+interface UseStreamReturn {
+  startStream: (url: string) => Promise<void>;
+  stopStream: () => Promise<void>;
+  session: StreamSession | null;
+  isLoading: boolean;
+  error: string | null;
+}
+```
+
+**Lógica interna:**
+1. `startStream(url)`:
+   - Chamar `POST /api/stream/start`
+   - Guardar `sessionId` no Zustand store
+   - Iniciar polling ao status (a cada 2 segundos)
+   - Quando `status === "ready"`, parar polling e actualizar estado
+   - Timeout de 2 minutos: se não ficar ready, mostrar erro "Tempo de espera excedido."
+
+2. `stopStream()`:
+   - Chamar `DELETE /api/stream/{sessionId}`
+   - Limpar estado local
+   - Destruir instância hls.js
+
+3. Polling de status:
+   - Usar `setInterval` com cleanup no `useEffect`
+   - Parar polling se status for `ready`, `error`, ou `stopped`
+
+---
+
+### `src/stores/streamStore.ts` (Zustand)
+
+```typescript
+interface StreamStore {
+  sessionId: string | null;
+  status: StreamStatus;
+  title: string | null;
+  channel: string | null;
+  viewers: number | null;
+  streamUrl: string | null;
+  error: string | null;
+  setSession: (session: Partial<StreamStore>) => void;
+  reset: () => void;
+}
+```
+
+---
+
+### `src/lib/validators.ts` (Zod)
+
+```typescript
+const youtubeUrlSchema = z.string()
+  .url("URL inválido")
+  .refine(
+    (url) => /^https?:\/\/(www\.)?(youtube\.com\/(watch\?v=|live\/)|youtu\.be\/)[a-zA-Z0-9_-]{11}/.test(url),
+    { message: "O URL deve ser de uma live do YouTube" }
+  );
+
+const startStreamSchema = z.object({
+  url: youtubeUrlSchema
+});
+```
+
+---
+
+## TRATAMENTO DE ERROS — TODOS OS CENÁRIOS
+
+### Erros de URL
+- URL vazio → "Por favor insere um link do YouTube."
+- URL não é do YouTube → "O link deve ser do YouTube (youtube.com ou youtu.be)."
+- URL é vídeo normal (não live) → "Este vídeo não é uma live. Apenas lives em andamento são suportadas."
+- Live ainda não começou → "Esta live ainda não começou. Tenta de novo quando começar."
+- Live já terminou → "Esta live já terminou."
+
+### Erros de Rede/Servidor
+- Servidor offline → "Não foi possível ligar ao servidor. Verifica se está a correr."
+- Timeout ao extrair → "A extracção demorou demasiado. Tenta novamente."
+- yt-dlp não instalado → "yt-dlp não está instalado no servidor. Instala com: pip install yt-dlp"
+- ffmpeg não instalado → "ffmpeg não está instalado no servidor."
+
+### Erros de Geo-restrição
+- Stream restrito ao Brasil → Mensagem específica explicando que o servidor precisa estar no Brasil para aceder.
+
+### Erros de Reprodução (hls.js)
+- `NETWORK_ERROR` → Tentar reconectar automaticamente até 3 vezes com backoff de 5s
+- `MEDIA_ERROR` → Tentar `hls.recoverMediaError()` primeiro; se falhar, recriar instância hls
+- Erro fatal após retries → "Não foi possível reproduzir o stream. Tenta parar e reiniciar."
+
+### Erros de Sistema
+- Disco cheio (não consegue escrever segmentos) → Erro específico + limpeza automática de sessões antigas
+- Processo ffmpeg morreu inesperadamente → Actualizar status para `error`, notificar frontend
+
+---
+
+## ESTADOS DA APLICAÇÃO — TODOS OS CASOS
+
+```
+IDLE → (utilizador cola URL e submete) → EXTRACTING
+EXTRACTING → (yt-dlp falha) → ERROR
+EXTRACTING → (yt-dlp sucesso) → STARTING
+STARTING → (ffmpeg falha) → ERROR
+STARTING → (playlist pronta) → READY
+READY → (utilizador clica parar) → IDLE
+READY → (stream termina sozinho no YouTube) → ERROR("A live terminou.")
+READY → (perda de conexão do servidor) → ERROR("Ligação perdida.")
+ERROR → (utilizador clica "Tentar novamente") → IDLE
+```
+
+---
+
+## DETALHES DE UX IMPORTANTES
+
+1. **Auto-play com som:** Tentar dar play com som; se o browser bloquear, dar play sem som e mostrar botão "Clica para activar som" proeminente.
+
+2. **Persistência de sessão:** Guardar `sessionId` no `localStorage`. Se o utilizador fechar e reabrir a tab, verificar se a sessão ainda está activa e retomar automaticamente.
+
+3. **Indicador de latência:** Mostrar estimativa de atraso em segundos (HLS tem latência de 10-30s por defeito).
+
+4. **Feedback de copiar URL:** Se o utilizador tentar colar com Ctrl+V directamente na página (fora do input), focar o input automaticamente.
+
+5. **Responsive:** A aplicação deve funcionar bem em mobile (iPhone e Android). Player ocupa largura total. Botões com tamanho mínimo de 44px para toque.
+
+6. **Keyboard shortcuts:**
+   - `Space` → play/pause (quando player está visível)
+   - `F` → fullscreen
+   - `M` → mute/unmute
+
+7. **Reconexão automática:** Se o stream cair (perda de rede temporária), tentar reconectar automaticamente até 5 vezes com backoff exponencial (2s, 4s, 8s, 16s, 32s) antes de mostrar erro ao utilizador.
+
+8. **Notificação de stream pronto:** Usar a Web Notifications API para notificar o utilizador quando o stream estiver pronto (pedir permissão discretamente).
+
+---
+
+## SEGURANÇA
+
+1. **Sem autenticação** (uso pessoal, mas o servidor não deve ser um proxy aberto):
+   - Configurar CORS para aceitar apenas a origem do próprio frontend
+   - Não expor o endpoint publicamente sem alguma forma de protecção
+
+2. **Validação de URLs:** Nunca executar comandos do sistema com input do utilizador não validado. O URL do YouTube deve ser validado tanto no frontend (Zod) como no backend (regex) antes de ser passado ao yt-dlp.
+
+3. **Sanitização:** Usar sempre arrays de argumentos para `child_process.spawn`, nunca string interpolation em comandos do sistema.
+
+4. **Rate limiting:** Já especificado nos middlewares.
+
+5. **Tamanho máximo de tmp:** Monitorizar o tamanho total da pasta `/tmp/streams/`. Se exceder 2GB, parar o stream mais antigo e notificar.
+
+---
+
+## INSTALAÇÃO DAS DEPENDÊNCIAS DO SISTEMA
+
+O servidor precisa de ter `yt-dlp` e `ffmpeg` disponíveis. Criar um script de setup (`setup.sh`):
+
+```bash
+#!/bin/bash
+# Instalar yt-dlp
+pip install yt-dlp
+# OU download directo:
+# curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+# chmod a+rx /usr/local/bin/yt-dlp
+
+# Instalar ffmpeg (Ubuntu/Debian)
+apt-get update && apt-get install -y ffmpeg
+
+echo "Setup concluído!"
+echo "yt-dlp version: $(yt-dlp --version)"
+echo "ffmpeg version: $(ffmpeg -version | head -1)"
+```
+
+---
+
+## PACKAGE.JSON — DEPENDÊNCIAS
+
+```json
+{
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "fluent-ffmpeg": "^2.1.2",
+    "yt-dlp-wrap": "^2.3.12",
+    "uuid": "^9.0.0",
+    "node-cron": "^3.0.3",
+    "express-rate-limit": "^7.1.5",
+    "hls.js": "^1.5.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "@tanstack/react-query": "^5.0.0",
+    "zustand": "^4.4.7",
+    "react-hook-form": "^7.49.0",
+    "zod": "^3.22.4",
+    "@hookform/resolvers": "^3.3.2",
+    "lucide-react": "^0.294.0",
+    "tailwindcss": "^3.3.5",
+    "clsx": "^2.0.0",
+    "tailwind-merge": "^2.1.0"
+  }
+}
+```
+
+---
+
+## NOTAS FINAIS PARA O LOVABLE
+
+1. O backend (servidor Express) e o frontend (React) devem correr no mesmo projecto Lovable, com o servidor a escutar numa porta diferente ou configurado como servidor full-stack.
+
+2. A pasta `/tmp/streams/` deve estar no `.gitignore`.
+
+3. Todos os componentes React devem ter tipos TypeScript completos — zero uso de `any`.
+
+4. O código deve ser limpo, com comentários explicativos nos pontos mais complexos (especialmente a lógica de polling e o ciclo de vida do hls.js).
+
+5. Usar `try/catch` em todas as operações assíncronas, tanto no frontend como no backend.
+
+6. O design final deve parecer um produto profissional e minimalista — não um projecto de teste. Interface escura, tipografia limpa, transições suaves.
+
+---
+
+*Este prompt deve ser copiado e colado directamente no Lovable como a primeira mensagem do projecto.*

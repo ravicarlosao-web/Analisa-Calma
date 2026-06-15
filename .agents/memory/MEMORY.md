@@ -1,0 +1,2 @@
+- [StreamBR no-db pattern](streambr-no-db.md) — api-server tem @workspace/db em package.json mas NÃO deve ser importado; sem DATABASE_URL neste projecto.
+- [HLS stream path resolution](hls-path-resolution.md) — usar getTempDir() de lib/paths.ts para workspaceRoot estável entre dev e prod.
